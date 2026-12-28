@@ -59,6 +59,45 @@ public final class HtmlRenderer implements AutoCloseable {
         );
     }
 
+    private BrowserContext getOrCreateContext() {
+        BrowserContext context = contexts.get();
+        if (context != null && context.browser() != null && context.browser().isConnected()) {
+            return context;
+        }
+        resetCurrentWorkerContext();
+
+        Playwright instance = Playwright.create();
+        try {
+            context = instance.chromium()
+                    .launch(new BrowserType.LaunchOptions().setHeadless(true))
+                    .newContext();
+            context.setDefaultTimeout(timeoutMillis);
+            setup.accept(context);
+
+            playwright.set(instance);
+            contexts.set(context);
+            return context;
+        } catch (RuntimeException e) {
+            try {
+                instance.close();
+            } catch (RuntimeException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    private void resetCurrentWorkerContext() {
+        Playwright instance = playwright.get();
+        playwright.remove();
+        contexts.remove();
+        if (instance != null) {
+            try {
+                instance.close();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     private <T> T withPage(String html, Function<Page, T> renderer) {
         if (!Boolean.TRUE.equals(owned.get())) {
             throw new IllegalStateException(
@@ -66,26 +105,7 @@ public final class HtmlRenderer implements AutoCloseable {
             );
         }
 
-        BrowserContext context = contexts.get();
-
-        if (context == null) {
-            Playwright instance = Playwright.create();
-
-            try {
-                context = instance.chromium()
-                        .launch(new BrowserType.LaunchOptions().setHeadless(true))
-                        .newContext();
-
-                context.setDefaultTimeout(timeoutMillis);
-                setup.accept(context);
-
-                playwright.set(instance);
-                contexts.set(context);
-            } catch (RuntimeException e) {
-                instance.close();
-                throw e;
-            }
-        }
+        BrowserContext context = getOrCreateContext();
 
         try (Page page = context.newPage()) {
             page.setContent(html);
@@ -97,34 +117,17 @@ public final class HtmlRenderer implements AutoCloseable {
                     """);
 
             return renderer.apply(page);
+        } catch (RuntimeException e) {
+            if (context.browser() == null || !context.browser().isConnected()) {
+                resetCurrentWorkerContext();
+            }
+            throw e;
         }
     }
 
     public byte[] screenshot(String html) {
         // All browser operations, including initialization and shutdown, stay on their worker.
-        if (!Boolean.TRUE.equals(owned.get())) {
-            throw new IllegalStateException("Use the renderer executor");
-        }
-        BrowserContext context = contexts.get();
-        if (context == null) {
-            Playwright instance = Playwright.create();
-            try {
-                context = instance.chromium().launch(new BrowserType.LaunchOptions().setHeadless(true)).newContext();
-                context.setDefaultTimeout(timeoutMillis);
-                setup.accept(context);
-                playwright.set(instance);
-                contexts.set(context);
-            } catch (RuntimeException e) {
-                instance.close();
-                throw e;
-            }
-        }
-        try (Page page = context.newPage()) {
-            page.setContent(html);
-            page.waitForLoadState(LoadState.NETWORKIDLE);
-            page.waitForFunction("() => document.fonts.status === 'loaded' && Array.from(document.images).every(i => i.complete)");
-            return page.locator("body").screenshot();
-        }
+        return withPage(html, page -> page.locator("body").screenshot());
     }
 
     @Override
